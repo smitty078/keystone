@@ -6,6 +6,7 @@ import asyncio
 import logging
 import struct
 import time
+import zlib
 from collections import deque
 from fractions import Fraction
 
@@ -34,8 +35,17 @@ def frame_clock_changed(
 class CameraClock:
     """Estimate a monotonic-clock origin from a stream-copy output."""
 
-    def __init__(self) -> None:
+    def __init__(self, mode: bool | str = False, *, exact_frame_matching: bool = False) -> None:
+        self.exact_frame_matching = exact_frame_matching
+        self.origin_ms = self.mono_origin_ms = self.flv_offset_ms = None  # type: int | None
+        self.packet_ready, self.flv_ready = asyncio.Event(), asyncio.Event()
+        self._offset_ms: int | None = None
+        self._time_base = None
+        self.read_reference = None
+        self.using_utc = False
         self.frame_times: asyncio.Queue[int] = asyncio.Queue(maxsize=MAX_PENDING_FRAMES)
+        if mode == "utc":
+            self.utc = True
         self._next_frame_index = 1
         self._discard_before = 1
         self._retained_index: int | None = None
@@ -55,9 +65,66 @@ class CameraClock:
         self.calibration_pts_ms = 0
         self.resets = 0
 
+    def read_packet(self, line: bytes, offset_ms: int = 0) -> None:
+        if line.startswith(b"#tb 0:"):
+            self._time_base = Fraction(line.split()[-1].decode())
+        elif self._time_base and line.startswith(b"0,") and not self.packet_ready.is_set():
+            fields = line.split(b",")
+            ticks = int(fields[2])
+            if ticks == -(1 << 63):  # AV_NOPTS_VALUE
+                return
+            if self.origin_ms is None:
+                self._first_pts = (ticks * self._time_base * 1000 + Fraction(1, 2)) // 1
+                self.origin_ms = time.time_ns() // 1_000_000 + offset_ms - self._first_pts
+                self.mono_origin_ms = time.monotonic_ns() // 1_000_000 - self._first_pts
+            if self.read_reference:
+                self.read_reference([field.strip() for field in fields], ticks, offset_ms)
+            else:
+                self.packet_ready.set()
+
+    async def wait_origin(self, timeout: float = 0.5) -> None:
+        try:
+            async with asyncio.timeout(0.5 if self.read_reference else timeout):
+                await self.packet_ready.wait()
+        except TimeoutError:
+            if self.origin_ms is None:
+                raise
+            self.packet_ready.set()  # Freeze first-packet fallback for this input.
+
+    async def align_flv(self, pts: int) -> None:
+        await self.wait_origin()
+        self.flv_offset_ms = pts - self._first_pts
+        self.origin_ms -= self.flv_offset_ms
+        self.mono_origin_ms -= self.flv_offset_ms
+        self.flv_ready.set()
+
+    def wall_ms(self, pts: int) -> int:
+        return self.origin_ms + pts
+
+    def configure_timing(self, args: list[str], *, direct: bool, offset_ms: int = 0) -> None:
+        """Keep the existing probe and sampler on the original presentation timeline."""
+        if not (self.exact_frame_matching or self.read_reference):
+            return
+        sampler = "-stats_mux_pre_fmt" in args
+        if self.exact_frame_matching and sampler:
+            args[args.index("-stats_mux_pre_fmt") + 1] = "keystone_frame {n} {ptsi} {tbi}"
+        if "-write_prft" in args:
+            if self.read_reference:
+                # Filter before MP4 can synthesize a local timestamp for packets without PRFT.
+                start = args.index("-movflags")
+                args[start:start] = ["-bsf:v", "side_data=select=prft"]
+            args[args.index("-avoid_negative_ts") + 1] = "disabled"
+        if direct:
+            output = args.index("-an") if sampler and "-an" in args else len(args)
+            self._offset_ms = offset_ms
+            args[output:output] = [
+                "-map", "0:v:0", "-c:v", "copy", "-frames:v", str(MAX_PENDING_FRAMES if self.read_reference else 1),
+                "-avoid_negative_ts", "disabled", "-flush_packets", "1", "-f", "framecrc", "pipe:2",
+            ]
+
     @property
     def calibrated(self) -> bool:
-        return not self.failed and self.samples >= MIN_CALIBRATION_SAMPLES
+        return not self.failed and (self.using_utc or self.samples >= MIN_CALIBRATION_SAMPLES)
 
     @staticmethod
     def ffmpeg_args(args: list[str], probe_fd: int) -> list[str]:
@@ -85,16 +152,63 @@ class CameraClock:
         args[-1:-1] = ["-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "keystone_frame {pts} {tb}"]
         return args
 
+    @property
+    def utc(self) -> bool:
+        return self.read_reference is not None
+
+    @utc.setter
+    def utc(self, enabled: bool) -> None:
+        self.read_reference = self._read_reference if enabled else None
+        self._samples = []
+        self._box = None
+
+    def _read_reference(self, fields: list[bytes], ticks: int, offset_ms: int) -> None:
+        if len(self._samples) < 2 and b"Producer Reference Time" in fields:
+            try:
+                crc = int(fields[fields.index(b"Producer Reference Time") + 2], 16)
+                sr = fields[fields.index(b"RTCP Sender Report") + 2] if b"RTCP Sender Report" in fields else None
+            except (IndexError, ValueError):
+                return
+            pts = ticks * self._time_base * VIDEO_TIMESCALE
+            received_us = time.time_ns() // 1000 + offset_ms * 1000
+            self._samples.append(((pts + Fraction(1, 2)) // 1, sr, crc, received_us))
+            self._calibrate()
+
+    def _calibrate(self) -> None:
+        if self._box is None or len(self._samples) < 2:
+            return
+        ticks, wall = self._box
+        (first, report, checksum, received_us), (second, next_report, next_checksum, second_us) = self._samples
+        if ticks != first:
+            return
+        # A duplicated sender report describes the second picture.
+        if report is not None and report == next_report and checksum == next_checksum:
+            ticks, received_us = second, second_us
+        # Recover the original microseconds from MP4 milliseconds and the native PRFT checksum.
+        matches = [us for us in range(wall * 1000, wall * 1000 + 1000)
+                   if zlib.adler32(struct.pack("=qi4x", us, 24), 0) == checksum]
+        if len(matches) == 1:
+            utc_ticks = (matches[0] * 9 + 50) // 100
+            origin = (utc_ticks - ticks + 45) // 90
+            # Compare with the matching packet, before pipe delays or millisecond rounding.
+            if matches[0] <= received_us + 250_000 and abs(origin - self.origin_ms) < 86_400_000:
+                self.origin_ms = origin
+                self.using_utc = True
+            self.packet_ready.set()
+
     def observe(self, payload: bytes, arrival_mono_ms: int) -> None:
-        if self.failed:
+        if self.failed or self.using_utc:
             return
         version_flags, _track, ntp, pts = struct.unpack(">IIQQ", payload)
         if version_flags >> 24 != 1:
             return
         reference_ms = (ntp * 1000 >> 32) - NTP_UNIX_SECONDS * 1000
-        # This experiment targets relative clocks. The muxer can synthesize
-        # an absolute reference from its local clock when RTCP is missing.
+        # Only trust absolute references verified against the input packet.
         if not 0 < reference_ms < 10 * 365 * 86_400_000:
+            if self.utc and self._box is None and not self.packet_ready.is_set():
+                wall = ((ntp * 1000 + (1 << 31)) >> 32) - NTP_UNIX_SECONDS * 1000
+                self._box = pts, wall
+                self._calibrate()
             return
         pts_ms = pts * 1000 // VIDEO_TIMESCALE
         at_zero = reference_ms - pts_ms
@@ -108,9 +222,8 @@ class CameraClock:
             if not reference_shift and self.last_pts_ms - pts_ms <= 2000:
                 return
             # An overlapping PTS range cannot identify the epoch of queued JPEGs.
-            # Keep analyzing them with read timestamps until FFmpeg reconnects.
             self.failed = True
-            LOG.warning("AI Port camera clock media PTS rewound; using read timestamps until reconnect")
+            LOG.warning("AI Port camera clock media PTS rewound; invalidating calibration")
             return
         if reference_shift or (
             self.last_reference_ms is not None and reference_ms < self.last_reference_ms
@@ -185,7 +298,7 @@ class CameraClock:
         finally:
             LOG.info(
                 "AI Port camera clock probe cam=%s samples=%d originMonoMs=%s valid=%s",
-                device_id, self.samples, self.origin_mono_ms, not self.failed and self.samples > 0,
+                device_id, self.samples, self.origin_mono_ms, self.calibrated,
             )
 
     def _prune_discarded(self) -> None:
@@ -205,20 +318,44 @@ class CameraClock:
         """Hold PTS pruning while fetching the timestamp for ``frame_index``."""
         self._retained_index = frame_index
 
-    async def read_stderr(self, stream: asyncio.StreamReader) -> bytes:
+    async def read_stderr(self, stream: asyncio.StreamReader, audio_packets=None) -> bytes:
         tail = bytearray()
-        while line := await stream.readline():
+        count = 0
+        while not stream.at_eof():
+            try:
+                line = await stream.readline()
+            except ValueError:  # Oversized diagnostic. Drain until the decoder stops.
+                if not self.exact_frame_matching:
+                    raise
+                self.failed, count = True, -1
+                continue
             if line.startswith(b"keystone_frame "):
-                if not self.failed:
+                if count >= 0 and (self.exact_frame_matching or not self.failed):
                     try:
-                        _, ticks, time_base = line.split()
-                        pts_ms = round(int(ticks) * Fraction(time_base.decode()) * 1000)
+                        if self.exact_frame_matching:
+                            _, index, ticks, time_base, *sizes = line.split()
+                            if int(index) != count or (audio_packets is None and (sizes or int(ticks) < 0)):
+                                raise ValueError("Picture sequence lost")
+                            count += 1
+                            if audio_packets is not None:
+                                size, = sizes
+                                if time_base != b"1/16000" or int(size) <= 0 or int(ticks) == -(1 << 63):
+                                    raise ValueError("Invalid PCM timestamp")
+                                audio_packets.put_nowait((int(ticks), int(size)))
+                                continue
+                        else:
+                            _, ticks, time_base = line.split()
+                        pts = int(ticks) * Fraction(time_base.decode()) * 1000
+                        pts_ms = int(pts + Fraction(1, 2)) if self.exact_frame_matching else round(pts)
                         self._prune_discarded()
                         self.frame_times.put_nowait(pts_ms)
                         self._prune_discarded()
                     except (ValueError, ZeroDivisionError, asyncio.QueueFull):
+                        count = -1  # Drain diagnostics, never pair subsequent PTS with earlier pictures.
                         self.failed = True
             else:
+                if self._offset_ms is not None:
+                    self.read_packet(line, self._offset_ms)
                 tail.extend(line)
                 del tail[:-4096]
         return bytes(tail)
@@ -226,11 +363,12 @@ class CameraClock:
     async def frame_timestamp(
         self, read_wall_ms: int, read_mono_ms: int, *, pts_source: CameraClock | None = None,
     ) -> tuple[int, object | None]:
-        """Return the timestamp and its calibration identity, or None for read time."""
+        """Return the picture wall time and a calibration identity when available."""
         source = self if pts_source is None else pts_source
+        source.picture_ms = None
         target = source._retained_index
         try:
-            if not source.failed:
+            if not source.failed or (source.exact_frame_matching and (target is not None or not source.frame_times.empty())):
                 if target is not None and source._next_frame_index > target:
                     source.failed = True
                 else:
@@ -246,6 +384,10 @@ class CameraClock:
                         # Losing one PTS makes the remaining FIFO association unsafe.
                         source.failed = True
                     else:
+                        source.picture_ms = pts_ms
+                        if self._offset_ms is not None and not self.packet_ready.is_set():
+                            await self.wait_origin()
+                        pts_ms -= self.flv_offset_ms or 0
                         calibration = None if self.failed else self._calibration_for_pts(pts_ms)
                         if calibration is not None:
                             pts_origin_ms, epoch = calibration
@@ -254,6 +396,8 @@ class CameraClock:
                             wall_offset_ms = read_wall_ms - read_mono_ms
                             wall_ms = min(pts_origin_ms + pts_ms + wall_offset_ms, read_wall_ms)
                             return self._timestamp_in_protect_clock(wall_ms, epoch, wall_offset_ms)
+                        if self.using_utc or (source.exact_frame_matching and self.origin_ms is not None):
+                            return self.wall_ms(source.picture_ms), self.epoch if self.using_utc else None
             # Read timestamps can be far ahead of the camera timeline during a backlog.
             return read_wall_ms, None
         finally:
@@ -277,6 +421,8 @@ class CameraClock:
         return wall_ms, self._output_epoch
 
     def _calibration_for_pts(self, pts_ms: int) -> tuple[int, object] | None:
+        if self.using_utc:
+            return None
         if pts_ms >= self.calibration_pts_ms:
             if self.calibrated:
                 assert self.origin_mono_ms is not None and self.reference_at_zero_ms is not None

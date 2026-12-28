@@ -218,6 +218,7 @@ acceleration:
 #     hint: "Bottom foreground near the gate leads toward the house; top road is the public street. Moving bottom-to-top is exiting; top-to-bottom is entering; moving across the top is driving past on the street."
 #   cam_front_yard:
 #     name: Front Yard
+#     camera_clock: utc           # off/false, adaptive or utc. Omit to inherit aiport.camera_clock.
 #     hint: "House is on the left/foreground; uphill driveway at top-center leads away from the house toward the gate."
 #   cam_ceiling_corner:
 #     name: Ceiling Corner
@@ -227,7 +228,9 @@ acceleration:
 #                                     # types use aiport.confidence_threshold). Default null. Keep conservative
 #                                     # (e.g. >= 0.35): very low values such as 0.25 can produce false boxes.
 #   "02:00:00:00:00:01":
+#     exact_frame_matching: "auto" # Use picture timestamps for this camera. Default is "off".
 #     substream_discovery: false    # Skip ONVIF substream discovery for this camera
+#     aac_passthrough: auto         # Copy compatible mono AAC-LC, or fall back to transcoding
 
 # Optional known vehicle license-plate mapping (normalized uppercase plate -> friendly description).
 # Protect LPR forwards raw plate strings without console vehicle names; mapped plates appear naturally in captions.
