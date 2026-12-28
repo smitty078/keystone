@@ -176,3 +176,25 @@ async def test_camera_clock_discards_large_dropped_burst_without_overflow():
     finally:
         reader.cancel()
         await asyncio.gather(reader, return_exceptions=True)
+
+
+async def test_half_millisecond_rounds_up_and_missing_picture_stops_pairing():
+    clock = CameraClock(exact_frame_matching=True)
+    stream = asyncio.StreamReader()
+    stream.feed_data(b"keystone_frame 0 945 1/90000\nkeystone_frame 2 3105 1/90000\n")
+    stream.feed_eof()
+    await clock.read_stderr(stream)
+    assert clock.frame_times.get_nowait() == 11
+    assert clock.failed and clock.frame_times.empty()
+
+
+async def test_exact_picture_uses_uncalibrated_origin_without_claiming_sync(monkeypatch):
+    monkeypatch.setattr("time.time_ns", lambda: 1_000_000_000)
+    clock = CameraClock(exact_frame_matching=True)
+    clock.configure_timing([], direct=True, offset_ms=25)
+    stream = asyncio.StreamReader()
+    stream.feed_data(b"#tb 0: 1/90000\n0, 0, 9000, 3000, 1, 0xabc\nkeystone_frame 0 36000 1/90000\n")
+    stream.feed_eof()
+    await clock.read_stderr(stream)
+    assert await clock.frame_timestamp(9000, 8000) == (1325, None)
+    assert not clock.calibrated

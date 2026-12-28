@@ -583,3 +583,14 @@ async def test_relay_retries_when_reconnect_never_gets_a_keyframe(monkeypatch, f
             recovered.terminate.assert_not_called()
     finally:
         await relay.stop()
+
+
+async def test_exact_aac_rejects_unpaired_timestamps():
+    clock = aiport_flv._AacSampleClock()
+    for row in (b"", b"bad", b"#tb 0: 1/44100", b"0, 789, 789, 1024, 3, 0x00"):
+        stream = asyncio.StreamReader()
+        stream.feed_data(row + b"\n")
+        stream.feed_eof()
+        with pytest.raises(aiport_flv._AudioHeaderError):
+            await clock.packet_dts(stream, b"abc", 16)
+        assert clock.last_dts is None

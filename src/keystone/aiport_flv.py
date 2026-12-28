@@ -8,9 +8,11 @@ import hmac
 import logging
 import os
 import re
+import socket
 import ssl
 import struct
 import time
+import zlib
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
@@ -94,6 +96,7 @@ _H264_REQUIRED_MESSAGE = (
 _AUDIO_OUTPUT_INIT_ERROR_RE = re.compile(
     r"^Error initializing output stream 0:1\b"
     r"|^\[aost#0:1(?:/|\s).*?Error (?:initializing output stream|while opening encoder)\b"
+    r"|^\[flv @ [^]]+\] Tag \[10\](?:\[0\]){0,3} incompatible with output codec id"
     r"|^\[flv @ [^]]+\] Audio codec .*? not compatible with [Ff][Ll][Vv]\b"
 )
 _CQP_FALLBACK_ERROR_RE = re.compile(
@@ -234,6 +237,33 @@ class _AacSampleClock:
         self.rate = rate
         self.ticks_per_ms = (rate + _FLV_SCRIPT_CLOCKRATE - 1) // _FLV_SCRIPT_CLOCKRATE
         self.last_dts: int | None = None
+        self._shift_ms: int | None = None
+
+    async def packet_dts(self, stream: asyncio.StreamReader, data: bytes, ts_ms: int) -> int:
+        """Pair an FLV AAC payload with its sample ticks before FLV millisecond rounding."""
+        try:
+            async with asyncio.timeout(1):
+                while line := await stream.readline():
+                    if line.startswith(b"#tb 0:"):
+                        if line.split()[-1] != f"1/{self.rate}".encode():
+                            raise _AudioHeaderError("AAC time base changed")
+                    elif not line.startswith(b"#"):
+                        break
+            track, dts, pts, _, size, checksum, *_ = line.split(b",")
+            ticks = int(pts)
+            if (track != b"0" or ticks == -(1 << 63) or int(dts) != ticks
+                    or int(size) != len(data) or int(checksum, 16) != zlib.adler32(data, 0)):
+                raise _AudioHeaderError("AAC timestamp does not match the encoded packet")
+        except (ValueError, TimeoutError) as exc:
+            raise _AudioHeaderError("Missing or invalid AAC timestamp") from exc
+        # FLV may move the whole timeline forward for negative startup DTS.
+        shift = ts_ms - (ticks * 1000 + self.rate // 2) // self.rate
+        if self._shift_ms is None:
+            self._shift_ms = shift
+        if abs(shift - self._shift_ms) > 1:
+            raise _AudioHeaderError("AAC and FLV timelines diverged")
+        self.last_dts = max(0, ticks + (self._shift_ms * self.rate + 500) // 1000)
+        return self.last_dts
 
     def advance(self, timestamp_ms: int) -> int:
         target = max(0, timestamp_ms) * self.rate // _FLV_SCRIPT_CLOCKRATE
@@ -892,6 +922,7 @@ class LocalFlvSubscription:
         # which it can emit only once video resumes.
         self.late_from_ms = 0
         self.late_until_ms = 0
+        self.audio_packets = asyncio.Queue(maxsize=4096) if tag_type == _FLV_AUDIO and relay.exact_frame_matching else None
         self._clock_anchors: deque[tuple[int, int]] = deque(maxlen=512)
 
     def frame_timing(self, media_ms: float, now_mono: float) -> tuple[int, int] | None:
@@ -918,6 +949,8 @@ class LocalFlvSubscription:
 
     def frame_wall_ms(self, frame_ms: int) -> int | None:
         """Map a decoded frame's FLV timestamp to the recording wall clock."""
+        if self.camera_clock is not None and self.camera_clock.flv_ready.is_set() and self.camera_clock.origin_ms is not None:
+            return self.camera_clock.wall_ms(frame_ms)
         if not self._clock_anchors:
             return None
         next_wall = None
@@ -1030,7 +1063,8 @@ class FlvStreamRelay:
         client_ssl_context: ssl.SSLContext | None = None,
         expected_fingerprint: str | None = None,
         clock_offset_ms: Callable[[], int] | None = None,
-        camera_clock: bool = False,
+        camera_clock: bool | str = False,
+        exact_frame_matching: bool = False,
         local_consumers_wanted: Callable[[], bool] | None = None,
         local_only: bool = False,
         vaapi_transcode: VaapiTranscode | None = None,
@@ -1082,6 +1116,7 @@ class FlvStreamRelay:
         self.max_consecutive_failures = max(0, int(max_consecutive_failures))
         self._on_unavailable = on_unavailable
         self._camera_clock_enabled = camera_clock
+        self.exact_frame_matching = exact_frame_matching
         self._camera_clock: CameraClock | None = None
         self._clock_retry_at = 0.0
         self._clock_backoff = 1.0
@@ -1227,11 +1262,17 @@ class FlvStreamRelay:
 
     def _publish_local(
         self, tag_type: int, standard_wire: bytes, ts_ms: int, *, wall_ms: int | None = None,
+        audio_clock: _AacSampleClock | None = None,
     ) -> None:
         for subscription in tuple(self._local_subscribers):
             if subscription.tag_type != tag_type:
                 continue
             if subscription.initialized:
+                if audio_clock is not None and subscription.audio_packets is not None:
+                    if subscription.audio_packets.full():
+                        subscription.close(source_ended=True)
+                        continue
+                    subscription.audio_packets.put_nowait((audio_clock.last_dts, _AAC_FRAME_SAMPLES, audio_clock.rate))
                 subscription.live = True
                 subscription.mark_live(ts_ms, wall_ms=wall_ms)
                 subscription.push(standard_wire)
@@ -1537,6 +1578,8 @@ class FlvStreamRelay:
 
     def _clocks_since(self, wall_ms: int, stream_ms: int) -> tuple[int, int]:
         now_wall = int(time.time() * 1000) + self._clock_offset_ms()
+        if self._camera_clock is not None and self._camera_clock.origin_ms is not None:
+            return now_wall, now_wall - self._camera_clock.origin_ms
         if wall_ms > 0:
             stream_ms += max(0, now_wall - wall_ms)
         return now_wall, stream_ms
@@ -1857,6 +1900,8 @@ class FlvStreamRelay:
         bootstrap_ts = gop_tags[0][0] if gop_tags else ts_ms
         wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
         bootstrap_wall_ms = max(0, wall_ms - max(0, ts_ms - bootstrap_ts))
+        if self._camera_clock is not None and self._camera_clock.origin_ms is not None:
+            bootstrap_wall_ms = self._camera_clock.wall_ms(bootstrap_ts)
 
         meta_data = (
             _rewrite_metadata_stream_name(cached_metadata, sink.stream_name)
@@ -1961,7 +2006,12 @@ class FlvStreamRelay:
         if self._stream_has_audio:
             args.extend(["-map", "0:a:0?", "-c:a", "copy" if self._copy_audio else "aac"])
             if not self._copy_audio:
-                args.extend(["-ar", str(_FLV_AUDIO_CLOCKRATE), "-ac", "1", "-b:a", "64k"])
+                # Preserve source cadence and omit the AAC encoder's priming packet.
+                if self.exact_frame_matching:
+                    args.extend(["-bsf:a", "noise=drop='eq(n,0)'"])
+                else:
+                    args.extend(["-ar", str(_FLV_AUDIO_CLOCKRATE)])
+                args.extend(["-ac", "1", "-b:a", "64k"])
         else:
             args.append("-an")
         args.extend(
@@ -1980,7 +2030,7 @@ class FlvStreamRelay:
             await self._stream_flv(args)
             return
 
-        camera_clock = CameraClock()
+        camera_clock = CameraClock(self._camera_clock_enabled)
         read_fd, write_fd = os.pipe()
         probe_read = os.fdopen(read_fd, "rb", buffering=0)
         probe_write = os.fdopen(write_fd, "wb", buffering=0)
@@ -1993,7 +2043,6 @@ class FlvStreamRelay:
             )
             probe_task = asyncio.create_task(camera_clock.read_probe(stream, self.device_id))
             self._camera_clock = camera_clock
-            # Both muxers use the same FFmpeg input origin without -copyts.
             await self._stream_flv(
                 [*args, *CameraClock.probe_output_args(write_fd)], probe_write=probe_write,
             )
@@ -2025,17 +2074,49 @@ class FlvStreamRelay:
                 self._clock_retry_at = 0.0
 
     async def _stream_flv(self, args: list[str], *, probe_write: BinaryIO | None = None) -> None:
+        if not (self.exact_frame_matching and self._stream_has_audio):
+            return await self._run_flv(args, probe_write)
+        read, write = socket.socketpair()
+        with read, write:
+            stream, writer = await asyncio.open_connection(sock=read)
+            try:
+                # Keep the CRC stream separate from video clock diagnostics on stderr.
+                start = args.index("-f", args.index("-c:a"))
+                args[start:args.index("pipe:1") + 1] = [
+                    "-tag:a", "10", "-flags:a", "+global_header", "-flags:v", "+global_header",
+                    "-metadata", f"streamName={_STREAM_NAME_PLACEHOLDER}", "-f", "tee",
+                    f"[select=a:f=framecrc:flush_packets=1:onfail=ignore]pipe:{write.fileno()}|"
+                    "[f=flv:flvflags=no_duration_filesize]pipe:1",
+                ]
+                await self._run_flv(args, probe_write, stream, write)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+    async def _run_flv(self, args, probe_write, audio_stream=None, audio_write=None) -> None:
         # Dial all registered sinks concurrently while ffmpeg starts pulling RTSP
         for sink in list(self._sinks.values()):
             self._maybe_start_sink_connect(sink)
 
+        clock = self._camera_clock
+        if self.exact_frame_matching or (clock and clock.read_reference):
+            clock = clock or CameraClock()
+            clock.exact_frame_matching = self.exact_frame_matching
+            args.insert(1, "-copyts")
+            clock.configure_timing(args, direct=True)
+        else:
+            clock = None
         proc = await asyncio.create_subprocess_exec(
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            **({"pass_fds": (probe_write.fileno(),)} if probe_write is not None else {}),
+            pass_fds=tuple(fd.fileno() for fd in (probe_write, audio_write) if fd is not None),
         )
+        if audio_write is not None:
+            audio_write.close()
         self._proc = proc
+        if clock is not None:
+            self._camera_clock = clock
         if probe_write is not None:
             probe_write.close()
         assert proc.stdout is not None
@@ -2182,16 +2263,17 @@ class FlvStreamRelay:
                     and (data[0] >> 4) == 10
                     and data[1] == 0x00
                 ):
-                    if self._copy_audio:
+                    if self._copy_audio or self.exact_frame_matching:
                         config = int.from_bytes(data[2:4], "big")
                         frequency = (config >> 7) & 0x0F
                         if (data_size < 4 or config >> 11 != 2 or (config >> 3) & 0x0F != 1
                                 or config & 0x07 or frequency >= len(_AAC_SAMPLE_RATES)):
-                            raise _AudioHeaderError("AAC passthrough requires mono AAC-LC with an indexed sample rate")
+                            raise _AudioHeaderError("AAC requires mono AAC-LC with an indexed sample rate")
                         rate = _AAC_SAMPLE_RATES[frequency]
-                        _, _, value = (cached_metadata or b"").partition(_amf0_key("audiosamplerate") + b"\x00")
-                        if len(value) < 8 or struct.unpack_from(">d", value)[0] != rate:
-                            raise _AudioHeaderError("AAC sample rate is unavailable or inconsistent")
+                        if self._copy_audio:
+                            _, _, value = (cached_metadata or b"").partition(_amf0_key("audiosamplerate") + b"\x00")
+                            if len(value) < 8 or struct.unpack_from(">d", value)[0] != rate:
+                                raise _AudioHeaderError("AAC sample rate is unavailable or inconsistent")
                         if cached_aac_seq is None:
                             audio_clock = _AacSampleClock(rate)
                             self._audio_header_failures = 0
@@ -2253,14 +2335,26 @@ class FlvStreamRelay:
                 clockrate = _FLV_CLOCKRATES.get(tag_type, _FLV_SCRIPT_CLOCKRATE)
                 if tag_type == _FLV_AUDIO:
                     clockrate = audio_clock.rate
-                    dts = audio_clock.advance(ts_ms)
+                    dts = (await audio_clock.packet_dts(audio_stream, data[2:], ts_ms)
+                           if audio_stream is not None else audio_clock.advance(ts_ms))
                 else:
                     dts = ts_ms * clockrate // _FLV_SCRIPT_CLOCKRATE
                 raw_wire = std_wire + build_extended_trailer(dts, clockrate=clockrate)
+                composition = int.from_bytes(data[2:5], "big", signed=True) if clock and tag_type == _FLV_VIDEO else 0
+                if clock is not None and clock.flv_offset_ms is None:
+                    if tag_type == _FLV_AUDIO:
+                        self._publish_local(tag_type, std_wire, ts_ms, audio_clock=audio_clock)
+                    if tag_type != _FLV_VIDEO or data[1:2] != b"\x01" or not _avc_packet_content(cached_avc_seq or b"", raw_wire)[0]:
+                        continue
+                    await clock.align_flv(ts_ms + composition)
+                    if not self.exact_frame_matching and not clock.using_utc:
+                        clock.origin_ms = None  # Resume normal relay timing while adaptive calibrates.
+                        clock = None
+                        composition = 0
                 if (self.motion_video is not None and self.motion_video.enabled and self._avc_sequence
                         and tag_type == _FLV_VIDEO and data[1:2] == b"\x01"):
                     self.motion_video.append(self._avc_sequence, raw_wire, is_keyframe, ts_ms, int(now_mono * 1000))
-                wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
+                wall_ms = clock.wall_ms(ts_ms) if clock is not None else int(time.time() * 1000) + self._clock_offset_ms()
 
                 if tag_type in (_FLV_VIDEO, _FLV_AUDIO):
                     if not self._stream_established and cached_avc_seq is not None and is_keyframe:
@@ -2277,8 +2371,8 @@ class FlvStreamRelay:
                     self.last_stream_clock_ms = ts_ms
                     self.last_wall_clock_ms = wall_ms
                 if tag_type == _FLV_VIDEO:
-                    self.last_video_stream_clock_ms = ts_ms
-                    self.last_video_wall_clock_ms = wall_ms
+                    self.last_video_stream_clock_ms = ts_ms + composition
+                    self.last_video_wall_clock_ms = wall_ms + composition
 
                 # Keep raw video tags (including recovery-point SEI on open-GOP streams) for local decoders.
                 local_gop_tags, local_gop_bytes = _update_gop_cache(
@@ -2296,7 +2390,7 @@ class FlvStreamRelay:
                         self._gop_anchors.append((ts_ms, wall_ms))
                     self._publish_local(tag_type, std_wire, ts_ms, wall_ms=wall_ms)
                 elif tag_type == _FLV_AUDIO:
-                    self._publish_local(tag_type, std_wire, ts_ms)
+                    self._publish_local(tag_type, std_wire, ts_ms, audio_clock=audio_clock)
 
                 if protect_data is None:
                     continue
@@ -2348,6 +2442,9 @@ class FlvStreamRelay:
             if not self._audio_upgrade_pending:
                 raise
         finally:
+            if clock is not None:
+                clock.flv_ready.set()  # Release audio even if no picture arrived.
+                self._camera_clock = None
             if self.motion_video is not None:
                 self.motion_video.reset(int(time.monotonic() * 1000))
             await terminate_process(proc)
@@ -2369,6 +2466,9 @@ class FlvStreamRelay:
             line = await proc.stderr.readline()
             if not line:
                 return
+            if self._camera_clock is not None and line.startswith((b"#tb 0:", b"0,")):
+                self._camera_clock.read_packet(line, self._clock_offset_ms())
+                continue
             text = redact_stream_urls(
                 line.decode("utf-8", errors="replace").strip(),
                 stream_url=self.rtsp_url,
