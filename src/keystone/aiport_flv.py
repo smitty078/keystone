@@ -1113,6 +1113,7 @@ class FlvStreamRelay:
         self._media_changed = asyncio.Event()
         self._snapshot_waiters = 0
         self._probe_waiters = 0
+        self.utc = camera_clock == "utc"
         self.max_consecutive_failures = max(0, int(max_consecutive_failures))
         self._on_unavailable = on_unavailable
         self._camera_clock_enabled = camera_clock
@@ -2347,6 +2348,10 @@ class FlvStreamRelay:
                     if tag_type != _FLV_VIDEO or data[1:2] != b"\x01" or not _avc_packet_content(cached_avc_seq or b"", raw_wire)[0]:
                         continue
                     await clock.align_flv(ts_ms + composition)
+                    if self.utc:
+                        LOG.info("AI Port recording clock cam=%s channels=%s source=%s exact=%s",
+                                 self.device_id, ",".join(self._sinks), "UTC" if clock.using_utc else "fallback",
+                                 self.exact_frame_matching)
                     if not self.exact_frame_matching and not clock.using_utc:
                         clock.origin_ms = None  # Resume normal relay timing while adaptive calibrates.
                         clock = None

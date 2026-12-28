@@ -7457,6 +7457,40 @@ async def test_flv_sink_backoff_and_close_sinks_keep_motion_video_until_stop(mon
         assert replay.source_ended is True
 
 
+@pytest.mark.parametrize("override", [None, "off", "false", '"false"', "adaptive", "UTC"])
+def test_per_camera_clock(tmp_path, override):
+    clock = f"    camera_clock: {override}\n" if override else ""
+    utc = override == "UTC"
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"state_dir: {tmp_path}\ndevice:\n  advertise_ip: 127.0.0.1\ncameras:\n"
+        '  "00:00:5e:00:53:01":\n    name: Entry\n'
+        "  cam_id:\n    name: Front\n"
+        f"{clock}  default:\n    name: Hall\n"
+    )
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301")
+    svc.config.cameras = load_config(path, use_env=False).cameras
+    svc._protect_camera_ids_by_mac[cam.device_id] = "cam_id"
+    cam.relay = svc._create_camera_relay(cam)
+    assert cam.relay.utc is utc
+    assert svc._create_substream_relay(cam, cam.stream_url).utc is utc
+    for target in ("", "ALL", cam.device_id, "OTHER", "UTC"):
+        svc.config.aiport.camera_clock = target
+        inherited = target in ("ALL", cam.device_id)
+        assert (svc._clock_mode(cam.device_id) != "off") == (override in ("adaptive", "UTC") if override else inherited)
+        assert svc._clock_mode("default") == ("adaptive" if target == "ALL" else "off")
+    svc.config.cameras["00:00:5e:00:53:01"].camera_clock = "off"
+    assert svc._clock_mode(cam.device_id) == "off"
+
+
+@pytest.mark.parametrize("bad", ["on", "bogus", "true", "1", "relative"])
+def test_invalid_camera_clock(tmp_path, bad):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"cameras:\n  cam_id:\n    camera_clock: {bad}\n")
+    with pytest.raises(ValueError, match=r"cameras\.cam_id\.camera_clock"):
+        load_config(path, use_env=False)
+
+
 async def test_ui_stream_control_pairs_unifi_camera_from_protect_restream(
     tmp_path: Path, monkeypatch
 ):
@@ -7511,6 +7545,10 @@ async def test_ui_stream_control_pairs_unifi_camera_from_protect_restream(
         "UiStreamControl", {**pair, "deviceID": "AABBCCDDEE00", "ip": "2001:db8::1"}
     )
     assert svc._cameras["AABBCCDDEE00"].stream_url == "rtsp://[2001:db8::1]:7447/streamtoken"
+
+    svc.config.cameras["AABBCCDDEEFF"] = CameraContextConfig(camera_clock="utc")
+    await svc._dispatch_rpc("UiStreamControl", pair)
+    assert svc._cameras["AABBCCDDEEFF"].stream_url.endswith("/streamtoken?disableVideoAsRtcp=true")
 
     # Unpairing stops it like an ONVIF camera
     reply = await svc._dispatch_rpc(

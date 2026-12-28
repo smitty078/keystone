@@ -1,15 +1,96 @@
 import asyncio
 import struct
+import zlib
 
-from keystone.aiport_camera_clock import CameraClock
+import pytest
+
+from keystone.aiport_camera_clock import NTP_UNIX_SECONDS, CameraClock
+
+
+@pytest.mark.parametrize("exact", [False, True])
+@pytest.mark.parametrize("duplicate", [0, 3003])
+@pytest.mark.parametrize("reference", [1_700_000_000_000, 123_000, None])
+async def test_utc_origin(monkeypatch, exact, duplicate, reference):
+    arrival = 1_700_000_000_500
+    monkeypatch.setattr("time.time_ns", lambda: arrival * 1_000_000)
+    clock = CameraClock("utc", exact_frame_matching=exact)
+    args = clock.probe_output_args(7)
+    clock.configure_timing(args, direct=True)
+    assert args.count("framecrc") == 1 and "side_data=select=prft" in args
+    clock.read_packet(b"#tb 0: 1/90000")
+    clock.read_packet(b"0, 0, 0, 3003, 100, 0xabc")
+    if reference is not None:
+        for tick in (3003, 6006):
+            us = reference * 1000 + (6006 if duplicate else tick) * 100 // 9
+            crc = zlib.adler32(struct.pack("=qi4x", us, 24), 0)
+            sr = "RTCP Sender Report, 32, 0x1234," if duplicate else ""
+            clock.read_packet(f"0, 0, {tick}, 3003, 100, 0xabc, {sr} Producer Reference Time, 16, {crc:#x}".encode())
+            ntp = ((us // 1000 + NTP_UNIX_SECONDS * 1000) << 32) // 1000
+            clock.observe(struct.pack(">IIQQ", 0x1000018, 1, ntp, tick), 0)
+    assert clock.calibrated == (reference == 1_700_000_000_000)
+    expected = reference if reference and reference > 123_000 else arrival
+    clock.frame_times.put_nowait(200)
+    result = await clock.frame_timestamp(arrival + 9999, 0)
+    if expected == arrival:
+        assert result == (arrival + (200 if exact else 9999), None)
+        clock.observe(_probe_packet(arrival // 1000, 0), 0)
+        assert not clock.using_utc
+    else:
+        assert result == (expected + 200, clock.epoch)
+        assert clock._calibration_for_pts(200) is None
+        assert clock.origin_mono_ms is None
+    await clock.align_flv(233)
+    assert clock.wall_ms(433) == expected + 200
+
+
+@pytest.mark.parametrize("boxes_first", [False, True])
+@pytest.mark.parametrize("duplicate", [False, True])
+@pytest.mark.parametrize("ahead_us", [250_000, 250_001, 400_000])
+async def test_utc_trust_until_reconnect(monkeypatch, boxes_first, duplicate, ahead_us):
+    now = 1_700_000_000_000_000
+    monkeypatch.setattr("time.time_ns", lambda: now * 1000)
+
+    def feed(ahead):
+        nonlocal now
+        for boxes in (boxes_first, not boxes_first):
+            for ms in (40, 80):
+                now = start + (ms + (500 if boxes and not boxes_first else 0)) * 1000
+                us = start + ((80 if duplicate else ms) + 100) * 1000 + ahead
+                if boxes:
+                    ntp = ((us // 1000 + NTP_UNIX_SECONDS * 1000) << 32) // 1000
+                    clock.observe(struct.pack(">IIQQ", 0x1000018, 1, ntp, ms * 90), 0)
+                else:
+                    crc = zlib.adler32(struct.pack("=qi4x", us, 24), 0)
+                    sr = "RTCP Sender Report, 32, 0x1234," if duplicate else ""
+                    packet = f"0, 0, {ms * 90}, 3600, 100, 0, {sr} Producer Reference Time, 16, {crc:#x}"
+                    clock.read_packet(packet.encode(), 100)
+
+    for ahead in (ahead_us, -500_000):
+        start = now
+        clock = CameraClock("utc", exact_frame_matching=True)
+        clock.read_packet(b"#tb 0: 1/90000")
+        clock.read_packet(b"0, 0, 0, 3600, 100, 0", 100)
+        feed(ahead)
+        await clock.align_flv(233)
+        expected = start // 1000 + 100 + (ahead // 1000 if ahead <= 250_000 else 0)
+        feed(-500_000 if ahead > 250_000 else 400_000)
+        assert clock.using_utc == (ahead <= 250_000)
+        clock.frame_times.put_nowait(433)
+        wall, _ = await clock.frame_timestamp(expected + 2200, 0)
+        assert wall == clock.wall_ms(433) == expected + 200
 
 
 def _probe_packet(uptime_seconds: int, pts_seconds: int) -> bytes:
     return struct.pack(">IIQQ", 0x01000018, 1, (2_208_988_800 + uptime_seconds) << 32, pts_seconds * 90_000)
 
 
-async def test_camera_clock_preserves_timing_when_inference_falls_behind():
-    clock = CameraClock()
+@pytest.mark.parametrize("utc", [False, True])
+async def test_camera_clock_preserves_timing_when_inference_falls_behind(utc):
+    clock = CameraClock("utc" if utc else False)
+    if utc:
+        clock.configure_timing(clock.probe_output_args(7), direct=True)
+        clock.read_packet(b"#tb 0: 1/90000")
+        clock.read_packet(b"0, 0, 0, 3003, 100, 0xabc")
     for uptime, pts, arrival in [(100, 0, 1_005_400), (101, 1, 1_006_200), (102, 2, 1_007_250)]:
         clock.observe(_probe_packet(uptime, pts), arrival)
 

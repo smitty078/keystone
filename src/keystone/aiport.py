@@ -2509,6 +2509,11 @@ class AiPortService:
         audio = bool(payload.get("audio", True))
         aac_passthrough = self._camera_aac_passthrough(dev_id)
         cam = self._cameras.get(dev_id)
+        if ui_source and self._clock_mode(dev_id) == "utc":
+            url = urlsplit(stream_url)
+            if "disableVideoAsRtcp" not in parse_qs(url.query, keep_blank_values=True):
+                query = (url.query + "&" if url.query else "") + "disableVideoAsRtcp=true"
+                stream_url = url._replace(query=query).geturl()
         if cam is None:
             cam = PairedCameraState(device_id=dev_id, stream_url=stream_url)
             self._cameras[dev_id] = cam
@@ -2612,9 +2617,14 @@ class AiPortService:
             cam.substream_skip_logged = True
         return override
 
-    def _uses_camera_clock(self, cam: PairedCameraState) -> bool:
+    def _clock_mode(self, device_id: str) -> str:
         target = str(self.config.aiport.camera_clock or "").strip().upper()
-        return target in {"ALL", cam.device_id}
+        modes = (entry.camera_clock for entry in self._camera_config_entries(device_id))
+        return next(filter(None, modes), "adaptive" if target in {"ALL", device_id} else "off")
+
+    def _uses_camera_clock(self, cam: PairedCameraState) -> bool | str:
+        mode = self._clock_mode(cam.device_id)
+        return mode if mode == "utc" else mode == "adaptive"
 
     def _exact_frame_matching(self, cam: PairedCameraState) -> bool:
         # A later Protect ID lookup must not change the timeline of an active relay.
@@ -2677,7 +2687,7 @@ class AiPortService:
             expected_fingerprint=self.expected_fingerprint,
             exact_frame_matching=self._exact_frame_matching(cam),
             clock_offset_ms=lambda: self._clock_offset_ms,
-            camera_clock=False,
+            camera_clock="utc" if self._clock_mode(cam.device_id) == "utc" else False,
             max_consecutive_failures=3,
             on_unavailable=on_unavailable,
         )
@@ -4784,6 +4794,8 @@ class AiPortService:
                         read_fd, write_fd = os.pipe()
                         probe_read = os.fdopen(read_fd, "rb", buffering=0)
                         probe_fds = (write_fd,)
+                        if use_camera_clock == "utc":
+                            camera_clock.utc = True
                         args = camera_clock.ffmpeg_args(args, write_fd)
                     camera_clock.configure_timing(args, direct=decoder_input is None, offset_ms=self._clock_offset_ms)
                 pass_fds = probe_fds + ((snapshot_frames.write_fd,) if snapshot_frames else ())

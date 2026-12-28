@@ -6,6 +6,7 @@ import asyncio
 import logging
 import struct
 import time
+import zlib
 from collections import deque
 from fractions import Fraction
 
@@ -43,6 +44,8 @@ class CameraClock:
         self.read_reference = None
         self.using_utc = False
         self.frame_times: asyncio.Queue[int] = asyncio.Queue(maxsize=MAX_PENDING_FRAMES)
+        if mode == "utc":
+            self.utc = True
         self._next_frame_index = 1
         self._discard_before = 1
         self._retained_index: int | None = None
@@ -75,7 +78,7 @@ class CameraClock:
                 self.origin_ms = time.time_ns() // 1_000_000 + offset_ms - self._first_pts
                 self.mono_origin_ms = time.monotonic_ns() // 1_000_000 - self._first_pts
             if self.read_reference:
-                self.read_reference([field.strip() for field in fields], ticks)
+                self.read_reference([field.strip() for field in fields], ticks, offset_ms)
             else:
                 self.packet_ready.set()
 
@@ -121,7 +124,7 @@ class CameraClock:
 
     @property
     def calibrated(self) -> bool:
-        return not self.failed and self.samples >= MIN_CALIBRATION_SAMPLES
+        return not self.failed and (self.using_utc or self.samples >= MIN_CALIBRATION_SAMPLES)
 
     @staticmethod
     def ffmpeg_args(args: list[str], probe_fd: int) -> list[str]:
@@ -149,16 +152,63 @@ class CameraClock:
         args[-1:-1] = ["-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "keystone_frame {pts} {tb}"]
         return args
 
+    @property
+    def utc(self) -> bool:
+        return self.read_reference is not None
+
+    @utc.setter
+    def utc(self, enabled: bool) -> None:
+        self.read_reference = self._read_reference if enabled else None
+        self._samples = []
+        self._box = None
+
+    def _read_reference(self, fields: list[bytes], ticks: int, offset_ms: int) -> None:
+        if len(self._samples) < 2 and b"Producer Reference Time" in fields:
+            try:
+                crc = int(fields[fields.index(b"Producer Reference Time") + 2], 16)
+                sr = fields[fields.index(b"RTCP Sender Report") + 2] if b"RTCP Sender Report" in fields else None
+            except (IndexError, ValueError):
+                return
+            pts = ticks * self._time_base * VIDEO_TIMESCALE
+            received_us = time.time_ns() // 1000 + offset_ms * 1000
+            self._samples.append(((pts + Fraction(1, 2)) // 1, sr, crc, received_us))
+            self._calibrate()
+
+    def _calibrate(self) -> None:
+        if self._box is None or len(self._samples) < 2:
+            return
+        ticks, wall = self._box
+        (first, report, checksum, received_us), (second, next_report, next_checksum, second_us) = self._samples
+        if ticks != first:
+            return
+        # A duplicated sender report describes the second picture.
+        if report is not None and report == next_report and checksum == next_checksum:
+            ticks, received_us = second, second_us
+        # Recover the original microseconds from MP4 milliseconds and the native PRFT checksum.
+        matches = [us for us in range(wall * 1000, wall * 1000 + 1000)
+                   if zlib.adler32(struct.pack("=qi4x", us, 24), 0) == checksum]
+        if len(matches) == 1:
+            utc_ticks = (matches[0] * 9 + 50) // 100
+            origin = (utc_ticks - ticks + 45) // 90
+            # Compare with the matching packet, before pipe delays or millisecond rounding.
+            if matches[0] <= received_us + 250_000 and abs(origin - self.origin_ms) < 86_400_000:
+                self.origin_ms = origin
+                self.using_utc = True
+            self.packet_ready.set()
+
     def observe(self, payload: bytes, arrival_mono_ms: int) -> None:
-        if self.failed:
+        if self.failed or self.using_utc:
             return
         version_flags, _track, ntp, pts = struct.unpack(">IIQQ", payload)
         if version_flags >> 24 != 1:
             return
         reference_ms = (ntp * 1000 >> 32) - NTP_UNIX_SECONDS * 1000
-        # This experiment targets relative clocks. The muxer can synthesize
-        # an absolute reference from its local clock when RTCP is missing.
+        # Only trust absolute references verified against the input packet.
         if not 0 < reference_ms < 10 * 365 * 86_400_000:
+            if self.utc and self._box is None and not self.packet_ready.is_set():
+                wall = ((ntp * 1000 + (1 << 31)) >> 32) - NTP_UNIX_SECONDS * 1000
+                self._box = pts, wall
+                self._calibrate()
             return
         pts_ms = pts * 1000 // VIDEO_TIMESCALE
         at_zero = reference_ms - pts_ms
@@ -371,6 +421,8 @@ class CameraClock:
         return wall_ms, self._output_epoch
 
     def _calibration_for_pts(self, pts_ms: int) -> tuple[int, object] | None:
+        if self.using_utc:
+            return None
         if pts_ms >= self.calibration_pts_ms:
             if self.calibrated:
                 assert self.origin_mono_ms is not None and self.reference_at_zero_ms is not None

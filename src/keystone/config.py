@@ -319,6 +319,7 @@ class CameraContextConfig:
     hint: str = ""
     face_scan_rotations: list[int] = field(default_factory=list)
     confidence_threshold: float | dict[str, float] | None = None
+    camera_clock: str | None = field(default=None, kw_only=True)
     substream_discovery: bool | None = None
     exact_frame_matching: str | None = None
     aac_passthrough: str | None = None
@@ -786,6 +787,11 @@ class Config:
                 entry.face_scan_rotations,
                 field_name=f"cameras.{key}.face_scan_rotations",
             )
+            if entry.camera_clock is not None:
+                mode = str(entry.camera_clock).strip().lower()
+                if mode not in {"off", "false", "adaptive", "utc"}:
+                    raise ValueError(f"cameras.{key}.camera_clock must be off, false, adaptive or utc")
+                entry.camera_clock = "off" if mode == "false" else mode
             entry.confidence_threshold = _parse_camera_confidence_threshold(
                 entry.confidence_threshold,
                 field_name=f"cameras.{key}.confidence_threshold",
@@ -1452,6 +1458,7 @@ def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, Ca
                 hint=str(entry.get("hint") or "").strip(),
                 face_scan_rotations=entry.get("face_scan_rotations", []),
                 confidence_threshold=entry.get("confidence_threshold"),
+                camera_clock=entry.get("camera_clock"),
                 substream_discovery=entry.get("substream_discovery"),
                 exact_frame_matching=entry.get("exact_frame_matching"),
                 aac_passthrough=entry.get("aac_passthrough"),
