@@ -58,7 +58,11 @@ The built-in virtual AI Port (`UP AI PORT X`, `0xa5f5`) for ONVIF cameras and ol
 | `onvif_motion_sources.<mac>.username` | empty | — | Login for that service. With a configured source, Keystone uses these credentials instead of the paired stream login. |
 | `onvif_motion_sources.<mac>.password_env` | empty | — | Name of the environment variable that holds the password. Requires `username`. If the variable is unset, that camera reports `credential-unavailable` and keeps frame motion. |
 | `onvif_motion_sources.<mac>.source_token` | empty | — | On a multi-input encoder, the source token for the paired input, such as `VideoSource_1` |
-| `basic_motion_events` | `auto` with `camera_motion_events: auto`, otherwise `never` | `KEYSTONE_AIPORT_BASIC_MOTION_EVENTS` | Requires `camera_motion_events: auto` and a verified camera alarm. `never` disables basic motion events, `auto` reports eligible intervals without a qualifying smart event, and `always` reports eligible intervals even when a smart event occurred. |
+| `basic_motion_events` | `auto` with `camera_motion_events: auto`, otherwise `never` | `KEYSTONE_AIPORT_BASIC_MOTION_EVENTS` | `never` disables basic motion, `auto` reports eligible intervals without a qualifying smart event, and `always` also reports them alongside smart events. |
+
+With `camera_motion_events: auto`, only verified camera alarms supply basic motion for full-frame zones. Adding partial zones leaves the idle decoder parked. If the alarm is unavailable or unverified, Keystone does not switch to local polygon detection.
+
+For local motion in full-frame and partial zones, set `camera_motion_events: "off"` (or `false`) and `basic_motion_events: auto` or `always`. MotionGate reuses decoded frames and applies the motion threshold and exclusion zones. Continuous decoding uses more CPU than parking the decoder between alarms.
 
 ```yaml title="config.yaml"
 aiport:

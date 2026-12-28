@@ -11,6 +11,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -644,6 +645,11 @@ class MotionGate:
         self._bg += alpha * bg_delta
         self._bg_frames += 1
 
+        return self._motion_present(diff)
+
+    def _motion_present(self, diff: np.ndarray) -> bool:
+        if not diff.size:
+            return False
         if float(np.mean(diff)) >= self.threshold:
             return True
         return float(np.mean(diff >= self.pixel_delta)) >= self.active_fraction
@@ -671,6 +677,14 @@ class MotionGate:
         if float(np.mean(roi)) >= min_mean:
             return True
         return float(np.mean(roi >= pixel_delta)) >= min_active_fraction
+
+    def zone_motion(self, zones: Sequence[SmartZone], exclusions: list[SmartZone]) -> dict[int, bool] | None:
+        if self.scene_transition or self._last_local_delta is None:
+            return None
+        diff = np.abs(self._last_local_delta - self._local_shift)
+        masks = build_motion_zone_mask(diff.shape, None, exclusions, None) if exclusions else None
+        allowed = ~masks.exclude if masks is not None else True
+        return {z.zone_id: self._motion_present(diff[_polygon_mask(diff.shape, z.polygon) & allowed]) for z in zones}
 
     def box_has_foreground(
         self,
@@ -820,6 +834,11 @@ def center_crop_box(
 
 
 def _polygon_mask(shape: tuple[int, int], polygon: list[tuple[float, float]]) -> np.ndarray:
+    return _cached_polygon_mask(shape, tuple(map(tuple, polygon)))
+
+
+@lru_cache(maxsize=128)
+def _cached_polygon_mask(shape: tuple[int, int], polygon: tuple[tuple[float, float], ...]) -> np.ndarray:
     """Vectorized ray-casting mask for cell centers on a ``(rows, cols)`` grid in 0..1000 coords."""
     rows, cols = shape
     px = ((np.arange(cols, dtype=np.float32) + 0.5) * (1000.0 / cols))[None, :]
@@ -832,6 +851,7 @@ def _polygon_mask(shape: tuple[int, int], polygon: list[tuple[float, float]]) ->
             x_int = (x2 - x1) * (py - y1) / (y2 - y1) + x1
             inside ^= crosses & (px < x_int)
         x1, y1 = x2, y2
+    inside.setflags(write=False)
     return inside
 
 
@@ -839,16 +859,16 @@ def build_motion_zone_mask(
     shape: tuple[int, int],
     zones: list[SmartZone] | None,
     exclude_zones: list[SmartZone],
-    object_types: set[str] | frozenset[str],
+    object_types: set[str] | frozenset[str] | None,
     *,
     has_lines_or_loiter: bool = False,
 ) -> MotionZoneMask | None:
-    """Smart-zone and exclude-zone masks on the MotionGate grid for ``object_types``."""
+    """Smart-zone and exclude-zone masks; None object types selects all classes."""
     allow: np.ndarray | None = None
     if zones is not None and not has_lines_or_loiter:
         allowed = np.zeros(shape, dtype=bool)
         for z in zones:
-            if z.object_types is not None and not (object_types & z.object_types):
+            if object_types is not None and z.object_types is not None and not (object_types & z.object_types):
                 continue
             if len(z.polygon) < 3:
                 allowed[:] = True
@@ -859,7 +879,7 @@ def build_motion_zone_mask(
     for ez in exclude_zones:
         if len(ez.polygon) < 3:
             continue
-        if ez.object_types is not None and not (object_types <= ez.object_types):
+        if object_types is not None and ez.object_types is not None and not (object_types <= ez.object_types):
             continue
         if excl is None:
             excl = np.zeros(shape, dtype=bool)
@@ -1484,6 +1504,10 @@ class SmartDetectTracker:
         return self._event_open or self.needs_inference
 
     @property
+    def event_open(self) -> bool:
+        return self._event_open
+
+    @property
     def needs_inference(self) -> bool:
         """Keep sampling open events and pending tracks, except during a hold with no active tracks."""
         return (
@@ -1607,13 +1631,13 @@ class SmartDetectTracker:
             and wall_ms > interval.start_wall_ms and stream_ms >= interval.start_stream_ms
         ):
             return [
-                ("EventSmartMotion", self._motion_edge("start", interval.start_wall_ms, interval.start_stream_ms)),
-                ("EventSmartMotion", self._motion_edge("stop", wall_ms, stream_ms)),
+                ("EventSmartMotion", self.motion_edge("start", interval.start_wall_ms, interval.start_stream_ms)),
+                ("EventSmartMotion", self.motion_edge("stop", wall_ms, stream_ms)),
                 *messages,
             ]
         return messages
 
-    def _motion_edge(self, edge: str, wall_ms: int, stream_ms: int) -> dict[str, Any]:
+    def motion_edge(self, edge: str, wall_ms: int, stream_ms: int) -> dict[str, Any]:
         return {
             "deviceID": self.device_id,
             "eventId": 0,

@@ -116,6 +116,13 @@ def test_motion_zone_mask_honors_smart_and_exclude_zones():
     assert len(blobs_smart) == 1
     assert _center(blobs_smart[0]) == pytest.approx((0.7, 0.6), abs=0.02)
 
+    # Basic motion reuses the same geometry without filtering the zone's object types.
+    basic = build_motion_zone_mask(MOTION_GRID_SHAPE, smart, excl, None)
+    assert np.array_equal(basic.allow, mask_smart.allow)
+    assert np.array_equal(basic.exclude, mask.exclude)
+    basic.allow[:] = False
+    assert np.array_equal(build_motion_zone_mask(MOTION_GRID_SHAPE, smart, excl, None).allow, mask_smart.allow)
+
     # A small mover straddling a smart-zone boundary whose bottom-center enters the zone keeps
     # all its motion cells intact instead of being clipped below min_cells.
     boundary_gate = _gate(_scene((0.7, 0.485, 30)))

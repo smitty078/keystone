@@ -91,6 +91,8 @@ The relay buffers four seconds of compressed H.264 and the preceding keyframe, c
 
 One camera motion interval can group several classified objects and their snapshots into a single smart event. With `aiport.camera_motion_events: auto`, Keystone can deliver basic motion by default when no qualifying smart event occurred and Protect enables a full-frame motion zone. With `aiport.basic_motion_events: always`, eligible camera alarm intervals also produce basic motion alongside smart events. Set it to `never` to suppress basic motion. The event includes a centered square scene thumbnail and a full-view JPEG when an appropriate camera sample is available. Protect applies its recording padding for the event type. Basic motion events also honor its minimum trigger duration and confirmation delays.
 
+With `aiport.camera_motion_events: false`, basic motion defaults to `never`. Set `aiport.basic_motion_events` to `auto` or `always` to enable MotionGate for full-frame and partial motion zones.
+
 ### Discovery and verification [#motion-discovery]
 
 - Camera discovery uses directed and link-local WS-Discovery probes for both the `tds:Device` and `dn:NetworkVideoTransmitter` types.
