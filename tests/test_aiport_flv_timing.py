@@ -320,30 +320,59 @@ async def test_aac_auto_falls_back_to_transcoding(ffmpeg_launches, config):
         await relay.stop()
 
 
-@pytest.mark.parametrize("late", [False, True])
-async def test_substream_probe_renews_deadline_after_copy_timeout(monkeypatch, ffmpeg_launches, late):
+@pytest.mark.parametrize(
+    "changes, audio, fallback_at, ready_at, expected",
+    [
+        pytest.param([], True, 15.2, 21, True, id="copy-timeout"),
+        pytest.param([(0.1, "auto")], True, 15.2, 21, True, id="early-switch"),
+        pytest.param([(10, "auto")], True, None, 21, True, id="mode-change"),
+        pytest.param([(10, "auto")], True, 25.2, 36, True, id="mode-then-copy-timeout"),
+        pytest.param([(10, "auto"), (18, "off")], True, None, 31, False, id="repeated-changes"),
+        pytest.param([(10, "off")], True, None, 21, False, id="same-mode"),
+        pytest.param([(10, "auto")], False, None, 21, False, id="video-only"),
+    ],
+)
+async def test_substream_probe_startup_windows(
+    monkeypatch, ffmpeg_launches, changes, audio, fallback_at, ready_at, expected,
+):
     loop = asyncio.get_running_loop()
     start = loop.time()
     elapsed = 0.0
     monkeypatch.setattr(loop, "time", lambda: start + elapsed)
-    relay = make_relay(aac_passthrough="off" if late else "auto", audio_header_timeout=15)
+    relay = make_relay(
+        aac_passthrough="off" if changes else "auto",
+        audio_header_timeout=15 if fallback_at is not None else 40,
+        video_header_timeout=40,
+        include_audio=audio,
+        local_consumers_wanted=lambda: True,
+    )
     probe = asyncio.create_task(relay.wait_until_ready(timeout=20))
     try:
-        await ffmpeg_launches.get()
+        proc = await ffmpeg_launches.get()
         await asyncio.sleep(0)
-        if late:
-            elapsed = 0.1
-            relay.set_aac_passthrough("auto")
-            await ffmpeg_launches.get()
+        for change_at, mode in changes:
+            elapsed = change_at
+            restart = audio and mode != relay.aac_passthrough
+            relay.set_aac_passthrough(mode)
+            if restart:
+                proc.terminate.assert_called_once()
+                proc = await ffmpeg_launches.get()
+                await asyncio.sleep(0)
+            else:
+                proc.terminate.assert_not_called()
+        if fallback_at is not None:
+            elapsed = fallback_at
+            proc = await ffmpeg_launches.get()
+            assert proc.args[proc.args.index("-c:a") + 1] == "aac"
             await asyncio.sleep(0)
-        elapsed = 15.2
-        transcoded = await ffmpeg_launches.get()
-        await asyncio.sleep(0)
-        elapsed = 21.1
-        transcoded.stdout.feed_data(_FLV_HEADER)
-        transcoded.tag(_VIDEO, _AVC_SEQUENCE, 0)
-        transcoded.tag(_VIDEO, _KEYFRAME, 0)
-        assert await probe
+        elapsed = ready_at
+        proc.stdout.feed_data(_FLV_HEADER)
+        if audio and proc.args[proc.args.index("-c:a") + 1] == "copy":
+            send_audio_metadata(proc, 16000)
+            proc.tag(_AUDIO, b"\xaf\x00\x14\x08", 0)
+        proc.tag(_VIDEO, _AVC_SEQUENCE, 0)
+        proc.tag(_VIDEO, _KEYFRAME, 0)
+        assert await probe is expected
     finally:
         await relay.stop()
 

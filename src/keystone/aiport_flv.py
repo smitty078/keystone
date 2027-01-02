@@ -1050,6 +1050,7 @@ class FlvStreamRelay:
         self.include_audio = include_audio
         self.aac_passthrough = aac_passthrough
         self._copy_audio = aac_passthrough == "auto"
+        self._audio_mode_restarts = 0
         self._copy_fallbacks = 0
         self._use_audio = include_audio
         self._audio_wanted = audio_wanted
@@ -1176,9 +1177,14 @@ class FlvStreamRelay:
         self.aac_passthrough = mode
         self._copy_audio = mode == "auto"
         if self._stream_has_audio and self._proc is not None:
-            self._audio_upgrade_pending = True
+            self._request_audio_mode_restart()
             with contextlib.suppress(ProcessLookupError):
                 self._proc.terminate()
+
+    def _request_audio_mode_restart(self) -> None:
+        if not self._audio_upgrade_pending:
+            self._audio_mode_restarts += 1
+            self._audio_upgrade_pending = True
 
     def _live_audio_retry_due(self, now_mono: float) -> bool:
         """A healthy video-only stream never reconnects, so it has to retry audio itself (#408)."""
@@ -1319,11 +1325,15 @@ class FlvStreamRelay:
             if not self._stopped:
                 self.start()
             try:
+                mode_restarts = self._audio_mode_restarts
                 fallbacks = self._copy_fallbacks
                 async with asyncio.timeout(timeout) as deadline:
                     while not self._stopped and not self.avc_incompatible and not self.unavailable:
+                        # Allow one new window per cause, even if the mode keeps changing.
+                        if mode_restarts is not None and mode_restarts != self._audio_mode_restarts:
+                            deadline.reschedule(asyncio.get_running_loop().time() + timeout)
+                            mode_restarts = None
                         if fallbacks is not None and fallbacks != self._copy_fallbacks:
-                            # Give the transcode attempt its own bounded startup window.
                             deadline.reschedule(asyncio.get_running_loop().time() + timeout)
                             fallbacks = None
                         if self._keyframe is not None and self._avc_sequence is not None:
@@ -2053,7 +2063,7 @@ class FlvStreamRelay:
         try:
             # The requested mode can change while spawning or opening the probe pipe.
             if self._stream_has_audio and (args[args.index("-c:a") + 1] == "copy") != self._copy_audio:
-                self._audio_upgrade_pending = True
+                self._request_audio_mode_restart()
                 return
             # Demand may have changed while subprocess creation was in flight.
             self.refresh_audio()
