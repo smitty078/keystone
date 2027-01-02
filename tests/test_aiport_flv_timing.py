@@ -320,6 +320,44 @@ async def test_aac_auto_falls_back_to_transcoding(ffmpeg_launches, config):
         await relay.stop()
 
 
+@pytest.mark.parametrize("switch_off", [False, True])
+async def test_stereo_copy_failure_during_sink_cleanup(monkeypatch, ffmpeg_launches, switch_off):
+    relay = make_relay(aac_passthrough="auto", local_consumers_wanted=lambda: True)
+    closing = asyncio.Event()
+    reset = relay._reset_all_sinks
+
+    async def signal_cleanup():
+        closing.set()
+        await reset()
+
+    monkeypatch.setattr(relay, "_reset_all_sinks", signal_cleanup)
+    try:
+        async with asyncio.timeout(5):
+            async with relay._sink_close_lock:
+                relay.start()
+                copied = await ffmpeg_launches.get()
+                assert copied.args[copied.args.index("-c:a") + 1] == "copy"
+                copied.stdout.feed_data(_FLV_HEADER)
+                copied.tag(_AUDIO, b"\xaf\x00\x11\x90", 0)  # Stereo AAC-LC
+                await closing.wait()
+                assert relay._proc is None
+                if switch_off:
+                    relay.set_aac_passthrough("off")
+
+            transcoded = await ffmpeg_launches.get()
+            assert "-an" not in transcoded.args
+            assert transcoded.args[transcoded.args.index("-c:a") + 1] == "aac"
+            assert relay._audio_header_failures == 0
+
+            transcoded.stderr.feed_data(b"Error initializing output stream 0:1\n")
+            transcoded.exit(1)
+            video_only = await ffmpeg_launches.get()
+            assert "-an" in video_only.args
+            assert relay._audio_header_failures == 1
+    finally:
+        await relay.stop()
+
+
 @pytest.mark.parametrize(
     "changes, audio, fallback_at, ready_at, expected",
     [

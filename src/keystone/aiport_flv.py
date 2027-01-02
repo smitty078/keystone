@@ -1635,6 +1635,8 @@ class FlvStreamRelay:
             self._cqp_fallback_needed = False
             self._clock_startup_failed = False
             delay = 1.0
+            # The requested mode can change while the failed attempt closes its sinks.
+            attempted_copy = self._copy_audio
             try:
                 await self._stream_once()
                 if self._audio_upgrade_pending:
@@ -1666,7 +1668,7 @@ class FlvStreamRelay:
                     break
                 if self._audio_upgrade_pending:
                     continue
-                if self._copy_audio:
+                if attempted_copy:
                     self._copy_fallbacks += 1
                     self._copy_audio = False
                     self._audio_upgrade_pending = True
