@@ -927,13 +927,7 @@ def test_camera_override_rejects_invalid_yaml_value(tmp_path: Path, field_name, 
         load_config(path, use_env=False, yaml_warnings=[])
 
 
-@pytest.mark.parametrize(
-    ("mac_setting", "protect_setting", "expected"),
-    [("null", "null", "off"), ("null", "auto", "auto"),
-     ("off", "auto", "off"), ("auto", "false", "auto")],
-)
-@pytest.mark.parametrize("late_mapping", [False, True])
-async def test_camera_aac_passthrough_override(tmp_path: Path, monkeypatch, mac_setting, protect_setting, expected, late_mapping):
+def _aac_service(tmp_path: Path, monkeypatch, mac_setting, protect_setting):
     monkeypatch.setattr(AiPortService, "_ensure_analyzer", lambda self, cam: None)
     monkeypatch.setattr(FlvStreamRelay, "start", lambda self: None)
     path = tmp_path / "config.yaml"
@@ -950,6 +944,17 @@ async def test_camera_aac_passthrough_override(tmp_path: Path, monkeypatch, mac_
     cfg = load_config(path, use_env=False)
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
     cameras = [{"id": "6b039e9301c6cf03e415a5aa", "mac": "AA:BB:CC:DD:EE:01", "name": "Camera"}]
+    return svc, cameras
+
+
+@pytest.mark.parametrize(
+    ("mac_setting", "protect_setting", "expected"),
+    [("null", "null", "off"), ("null", "auto", "auto"),
+     ("off", "auto", "off"), ("auto", "false", "auto")],
+)
+@pytest.mark.parametrize("late_mapping", [False, True])
+async def test_camera_aac_passthrough_override(tmp_path: Path, monkeypatch, mac_setting, protect_setting, expected, late_mapping):
+    svc, cameras = _aac_service(tmp_path, monkeypatch, mac_setting, protect_setting)
     if not late_mapping:
         svc._update_camera_names(cameras)
     try:
@@ -961,6 +966,33 @@ async def test_camera_aac_passthrough_override(tmp_path: Path, monkeypatch, mac_
         assert cam.substream_relay.aac_passthrough == expected
         assert cam.aac_passthrough == expected
         assert cam.relay.aac_passthrough == expected
+    finally:
+        await svc.stop()
+
+
+@pytest.mark.parametrize(("initial", "expected"), [("off", "auto"), ("auto", "off")])
+async def test_aac_mapping_changes_during_relay_shutdown(tmp_path: Path, monkeypatch, initial, expected):
+    svc, cameras = _aac_service(tmp_path, monkeypatch, "null", "auto")
+    if initial == "auto":
+        svc._update_camera_names(cameras)
+    try:
+        await svc._handle_onvif_stream_control({"deviceID": "AABBCCDDEE01", "streamUrl": "rtsp://127.0.0.1/main"})
+        cam = svc._cameras["AABBCCDDEE01"]
+        old_relay = cam.relay
+        assert old_relay.aac_passthrough == initial
+        stop = old_relay.stop
+
+        async def stop_with_mapping_change():
+            svc._update_camera_names(cameras if expected == "auto" else [])
+            await stop()
+
+        monkeypatch.setattr(old_relay, "stop", stop_with_mapping_change)
+        await svc._handle_onvif_stream_control({"deviceID": "AABBCCDDEE01", "streamUrl": "rtsp://127.0.0.1/new"})
+        assert cam.relay is not old_relay
+        cam.substream_relay = svc._create_substream_relay(cam, "rtsp://127.0.0.1/sub")
+        assert cam.aac_passthrough == expected
+        assert cam.relay.aac_passthrough == expected
+        assert cam.substream_relay.aac_passthrough == expected
     finally:
         await svc.stop()
 

@@ -2566,6 +2566,8 @@ class AiPortService:
             await self._stop_camera_pipelines(cam)
             if self._stopping:
                 return {"status": "error", "description": "AI Port is stopping"}
+            # Protect can refresh the camera ID mapping while the old pipelines stop.
+            aac_passthrough = self._camera_aac_passthrough(dev_id)
             cam.stream_url = stream_url
             self._clear_substream_state(cam)
             cam.substream_recovery_failures = 0
